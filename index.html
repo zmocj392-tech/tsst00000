@@ -1648,8 +1648,8 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
             showToast('تم تنزيل وتثبيت التطبيق على شاشتك الرئيسية بنجاح!');
         });
 
-        const DEFAULT_SUPABASE_URL = "https://vipinwhaaepyupgzusly.supabase.co";
-        const DEFAULT_SUPABASE_KEY = "sb_publishable__5i5NOlDjIrwdTCS4FASDQ_nrxQ_4im";
+        const DEFAULT_SUPABASE_URL = "https://hqhbxxlwtbhiythdkaox.supabase.co";
+        const DEFAULT_SUPABASE_KEY = "sb_publishable_SnxsFJPE7Dwyk_HpeVoj7w_RCe4LeDp";
         const STORAGE_SCOPE = (window.location.host || 'local') + '_' + (DEFAULT_SUPABASE_URL ? DEFAULT_SUPABASE_URL.slice(-10) : 'fresh');
         const STORAGE_KEY = 'digital_store_v4_' + STORAGE_SCOPE;
         try {
@@ -1672,7 +1672,10 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
         }
         let INITIAL_PAGE_HTML = '';
         let isInitialCloudLoading = false;
-        let lastCloudSnapshotSignature = '';
+        let isCloudSyncInFlight = false;
+        let lastConfigSignature = '';
+        let lastProductsSignature = '';
+        let lastOrdersSignature = '';
         let liveSyncIntervalId = null;
 
         const CURRENCIES = {
@@ -1870,7 +1873,7 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
 
         function saveStoreData(skipCloud = false) {
             persistLocalCacheSafely();
-            if (!skipCloud) syncToSupabaseBackground();
+            if (!skipCloud) syncConfigToSupabase();
         }
 
         // ==================== التحقق من مسار الإدارة السري ====================
@@ -1950,6 +1953,10 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
             document.getElementById('admin-dashboard').classList.remove('hidden');
             populateAdminSettingsForms();
             switchAdminTab('overview');
+            loadOrdersFromSupabase(true).then(() => {
+                renderAdminOverview();
+                renderAdminOrders();
+            });
             refreshRealSupabaseStorage(false);
         }
 
@@ -2914,7 +2921,7 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
         function handleTransferReceiptUpload(input) {
             const file = input.files && input.files[0];
             if (!file) return;
-            compressImageFile(file, 900, 0.72, (dataUrl) => {
+            compressImageFile(file, 480, 0.55, (dataUrl) => {
                 pendingReceiptBase64 = dataUrl;
                 document.getElementById('transfer-receipt-preview-img').src = dataUrl;
                 document.getElementById('transfer-receipt-preview-box').classList.remove('hidden');
@@ -3131,19 +3138,56 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
         }
 
         // ==================== تتبع الطلب ====================
-        async function openTrackModal() {
+        function openTrackModal() {
             document.getElementById('track-modal').classList.remove('hidden');
-            await loadFromSupabaseInitial();
+            const inp = document.getElementById('track-order-input');
+            if (inp) setTimeout(() => inp.focus(), 50);
         }
 
         async function trackOrder() {
-            const q = (document.getElementById('track-order-input').value || '').trim().toLowerCase();
+            const rawInput = (document.getElementById('track-order-input').value || '').trim();
+            const q = rawInput.toLowerCase();
             if (!q) {
                 showToast('أدخل رقم الطلب أو رقم الهاتف.', 'error');
                 return;
             }
-            await loadFromSupabaseInitial();
+            const listEl = document.getElementById('track-results-list');
+            listEl.classList.remove('hidden');
+            listEl.innerHTML = `<div class="text-center text-xs text-primary font-bold py-3"><i class="fa-solid fa-spinner fa-spin ml-1"></i>جاري البحث الفوري عن طلبك...</div>`;
+
             const qDigits = q.replace(/[^0-9]/g, '');
+            const client = initSupabaseClient();
+
+            // استعلام مباشر وسريع في السحابة عن هذا الطلب أو الهاتف فقط دون تحميل بقية فواتير المتجر
+            if (client) {
+                try {
+                    const queries = [];
+                    if (q.startsWith('ord-') || qDigits.length === 6) {
+                        const exactId = q.startsWith('ord-') ? rawInput.toUpperCase() : ('ORD-' + qDigits);
+                        queries.push(client.from('store_orders').select('data').eq('id', exactId));
+                    }
+                    if (qDigits.length >= 6) {
+                        const lastDigits = qDigits.slice(-8);
+                        queries.push(client.from('store_orders').select('data').ilike('data->>customerPhone', `%${lastDigits}%`).limit(15));
+                    }
+                    if (!queries.length) {
+                        queries.push(client.from('store_orders').select('data').ilike('id', `%${rawInput}%`).limit(10));
+                    }
+                    const results = await Promise.all(queries);
+                    results.forEach(res => {
+                        if (!res.error && Array.isArray(res.data)) {
+                            res.data.forEach(row => {
+                                if (!row || !row.data) return;
+                                const idx = storeData.orders.findIndex(o => o.id === row.data.id);
+                                if (idx !== -1) storeData.orders[idx] = row.data;
+                                else storeData.orders.unshift(row.data);
+                            });
+                        }
+                    });
+                    persistLocalCacheSafely();
+                } catch (e) {}
+            }
+
             const matches = storeData.orders.filter(o => {
                 const idMatch = (o.id || '').toLowerCase() === q;
                 const phoneDigits = (o.customerPhone || '').replace(/[^0-9]/g, '');
@@ -3151,8 +3195,6 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
                 return idMatch || phoneMatch;
             });
 
-            const listEl = document.getElementById('track-results-list');
-            listEl.classList.remove('hidden');
             if (!matches.length) {
                 listEl.innerHTML = `<div class="text-center text-xs text-red-500 font-bold py-3">لم يتم العثور على طلبات مطابقة.</div>`;
                 return;
@@ -3312,7 +3354,7 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
         function handleImageUpload(input) {
             const file = input.files && input.files[0];
             if (!file) return;
-            compressImageFile(file, 720, 0.78, (dataUrl) => {
+            compressImageFile(file, 480, 0.72, (dataUrl) => {
                 pendingImageBase64 = dataUrl;
                 document.getElementById('prod-img-preview').src = dataUrl;
             });
@@ -3801,7 +3843,7 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
         function handleLogoUpload(input) {
             const file = input.files && input.files[0];
             if (!file) return;
-            compressImageFile(file, 256, 0.85, (dataUrl) => {
+            compressImageFile(file, 192, 0.80, (dataUrl) => {
                 pendingLogoBase64 = dataUrl;
                 document.getElementById('admin-logo-preview').src = dataUrl;
                 document.getElementById('admin-logo-preview-wrap').classList.remove('hidden');
@@ -3821,7 +3863,7 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
         function handleAppIconUpload(input) {
             const file = input.files && input.files[0];
             if (!file) return;
-            compressImageFile(file, 256, 0.88, (dataUrl) => {
+            compressImageFile(file, 192, 0.82, (dataUrl) => {
                 pendingAppIconBase64 = dataUrl;
                 document.getElementById('admin-app-icon-preview').src = dataUrl;
                 document.getElementById('admin-app-icon-preview-wrap').classList.remove('hidden');
@@ -4082,94 +4124,33 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
             } catch (e) {
                 showToast('تم الحفظ محلياً، لكن تعذرت المزامنة: ' + (e.message || ''), 'error');
             }
+            applyThemeAndContent();
             updateSupabaseEmbedStatusBanner();
-            renderFooterPaymentBadges();
         }
 
-        // ==================== Supabase السحابي ====================
+        // ==================== دوال الربط والمزامنة الفورية مع Supabase ====================
+        let _activeSupaUrl = '';
+        let _activeSupaKey = '';
+
         function initSupabaseClient() {
             const url = (storeData.settings.supabaseUrl || '').trim();
             const key = (storeData.settings.supabaseKey || '').trim();
-            if (!url || !key || !window.supabase) return null;
-            try {
-                if (!supabaseClient || supabaseClient._url !== url || supabaseClient._key !== key) {
-                    supabaseClient = window.supabase.createClient(url, key);
-                    supabaseClient._url = url;
-                    supabaseClient._key = key;
-                }
-                return supabaseClient;
-            } catch (e) {
+            if (!url || !key || !window.supabase || typeof window.supabase.createClient !== 'function') {
+                supabaseClient = null;
                 return null;
             }
-        }
-
-        function copySupabaseSQL() {
-            const sql = `
-create table if not exists store_config (
-  id text primary key,
-  data jsonb not null,
-  updated_at timestamptz default now()
-);
-create table if not exists store_products (
-  id text primary key,
-  data jsonb not null,
-  updated_at timestamptz default now()
-);
-create table if not exists store_orders (
-  id text primary key,
-  data jsonb not null,
-  updated_at timestamptz default now()
-);
-alter table store_config enable row level security;
-alter table store_products enable row level security;
-alter table store_orders enable row level security;
-drop policy if exists "public_all_config" on store_config;
-create policy "public_all_config" on store_config for all using (true) with check (true);
-drop policy if exists "public_all_products" on store_products;
-create policy "public_all_products" on store_products for all using (true) with check (true);
-drop policy if exists "public_all_orders" on store_orders;
-create policy "public_all_orders" on store_orders for all using (true) with check (true);
-
-create or replace function get_db_storage_stats()
-returns json
-language plpgsql
-security definer
-as $$
-declare
-  used_b bigint;
-  limit_b bigint;
-begin
-  select pg_database_size(current_database()) into used_b;
-  if used_b > 524288000 then
-    limit_b := 8589934592;
-  else
-    limit_b := 524288000;
-  end if;
-  return json_build_object('used_bytes', used_b, 'limit_bytes', limit_b);
-end;
-$$;
-
-do $$
-begin
-  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and tablename = 'store_config') then
-    alter publication supabase_realtime add table store_config;
-  end if;
-  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and tablename = 'store_products') then
-    alter publication supabase_realtime add table store_products;
-  end if;
-  if not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime' and tablename = 'store_orders') then
-    alter publication supabase_realtime add table store_orders;
-  end if;
-end $$;
-            `.trim();
-            copyText(sql, 'تم نسخ كود الجداول (SQL)! الصقه في SQL Editor بـ Supabase واضغط Run.');
-        }
-
-        function openSupabaseSQLEditor() {
-            const url = (document.getElementById('set-supa-url').value || storeData.settings.supabaseUrl || '').trim();
-            const match = url.match(/https:\/\/([a-z0-9-]+)\.supabase\.co/i);
-            const target = match ? `https://supabase.com/dashboard/project/${match[1]}/sql/new` : 'https://supabase.com/dashboard';
-            window.open(target, '_blank', 'noopener');
+            if (supabaseClient && _activeSupaUrl === url && _activeSupaKey === key) {
+                return supabaseClient;
+            }
+            try {
+                supabaseClient = window.supabase.createClient(url, key);
+                _activeSupaUrl = url;
+                _activeSupaKey = key;
+                return supabaseClient;
+            } catch (e) {
+                supabaseClient = null;
+                return null;
+            }
         }
 
         function scheduleAutoConnectSupabase() {
@@ -4177,35 +4158,105 @@ end $$;
             autoSupaConnectTimer = setTimeout(() => {
                 const url = (document.getElementById('set-supa-url').value || '').trim();
                 const key = (document.getElementById('set-supa-key').value || '').trim();
-                if (url && key) {
-                    storeData.settings.supabaseUrl = url;
-                    storeData.settings.supabaseKey = key;
-                    persistLocalCacheSafely();
+                storeData.settings.supabaseUrl = url;
+                storeData.settings.supabaseKey = key;
+                persistLocalCacheSafely();
+                updateSupabaseEmbedStatusBanner();
+                if (url.startsWith('https://') && url.includes('.supabase.co') && key.length > 20) {
                     testAndSyncSupabase();
                 }
-            }, 700);
+            }, 900);
         }
 
-        async function syncSingleProductToSupabase(prod) {
-            const client = initSupabaseClient();
-            if (!client) return true;
-            try {
-                const { error } = await client.from('store_products').upsert({
-                    id: prod.id,
-                    data: prod,
-                    updated_at: new Date().toISOString()
-                });
-                if (error) throw error;
-                return true;
-            } catch (e) {
-                showToast('فشل حفظ المنتج في Supabase: ' + (e.message || 'تأكد من تشغيل كود SQL'), 'error');
-                return false;
-            }
+        function copySupabaseSQL() {
+            const sql = `
+create table if not exists store_config (
+  id text primary key,
+  data jsonb not null default '{}'::jsonb,
+  updated_at timestamptz default now()
+);
+
+create table if not exists store_products (
+  id text primary key,
+  data jsonb not null default '{}'::jsonb,
+  updated_at timestamptz default now()
+);
+
+create table if not exists store_orders (
+  id text primary key,
+  data jsonb not null default '{}'::jsonb,
+  updated_at timestamptz default now()
+);
+
+alter table store_config enable row level security;
+alter table store_products enable row level security;
+alter table store_orders enable row level security;
+
+drop policy if exists "Public full access config" on store_config;
+create policy "Public full access config" on store_config for all using (true) with check (true);
+
+drop policy if exists "Public full access products" on store_products;
+create policy "Public full access products" on store_products for all using (true) with check (true);
+
+drop policy if exists "Public full access orders" on store_orders;
+create policy "Public full access orders" on store_orders for all using (true) with check (true);
+
+create or replace function get_db_storage_stats()
+returns jsonb
+language plpgsql
+security definer
+as $$
+declare
+  used_b bigint;
+  limit_b bigint := 524288000;
+begin
+  select pg_database_size(current_database()) into used_b;
+  if used_b > 524288000 then
+    limit_b := 8589934592;
+  end if;
+  return jsonb_build_object('used_bytes', used_b, 'limit_bytes', limit_b);
+end;
+$$;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and tablename = 'store_config'
+  ) then
+    alter publication supabase_realtime add table store_config;
+  end if;
+
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and tablename = 'store_products'
+  ) then
+    alter publication supabase_realtime add table store_products;
+  end if;
+
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and tablename = 'store_orders'
+  ) then
+    alter publication supabase_realtime add table store_orders;
+  end if;
+end $$;
+            `.trim();
+            copyText(sql, 'تم نسخ كود الجداول (SQL) المحصّن! الصقه في SQL Editor بـ Supabase واضغط Run.');
+        }
+
+        function openSupabaseSQLEditor() {
+            const url = (document.getElementById('set-supa-url').value || storeData.settings.supabaseUrl || '').trim();
+            const match = url.match(/https:\/\/([a-z0-9-]+)\.supabase\.co/i);
+            const target = match
+                ? `https://supabase.com/dashboard/project/${match[1]}/sql/new`
+                : 'https://supabase.com/dashboard';
+            window.open(target, '_blank', 'noopener');
         }
 
         async function syncSingleOrderToSupabase(order) {
             const client = initSupabaseClient();
-            if (!client) return true;
+            if (!client || !order) return true;
             try {
                 const { error } = await client.from('store_orders').upsert({
                     id: order.id,
@@ -4213,56 +4264,119 @@ end $$;
                     updated_at: new Date().toISOString()
                 });
                 if (error) throw error;
+                lastOrdersSignature = computeOrdersSignature();
                 return true;
             } catch (e) {
-                showToast('فشل مزامنة الطلب مع Supabase: ' + (e.message || ''), 'error');
+                showToast('تنبيه: تعذرت مزامنة الطلب مع السحابة: ' + (e.message || ''), 'error');
                 return false;
             }
         }
 
-        async function syncToSupabaseBackground(throwOnError = false) {
+        async function syncSingleProductToSupabase(prod) {
+            const client = initSupabaseClient();
+            if (!client || !prod) return true;
+            try {
+                const { error } = await client.from('store_products').upsert({
+                    id: prod.id,
+                    data: prod,
+                    updated_at: new Date().toISOString()
+                });
+                if (error) throw error;
+                lastProductsSignature = computeProductsSignature();
+                return true;
+            } catch (e) {
+                showToast('تنبيه: تعذرت مزامنة المنتج مع السحابة: ' + (e.message || ''), 'error');
+                return false;
+            }
+        }
+
+        async function syncConfigToSupabase(throwOnError = false) {
             const client = initSupabaseClient();
             if (!client) return;
             try {
                 const cfg = { settings: storeData.settings, coupons: storeData.coupons };
                 const { error: cfgErr } = await client.from('store_config').upsert({ id: 'main', data: cfg, updated_at: new Date().toISOString() });
                 if (cfgErr) throw cfgErr;
-                if (storeData.products.length) {
-                    const { error: prodErr } = await client.from('store_products').upsert(storeData.products.map(p => ({ id: p.id, data: p, updated_at: new Date().toISOString() })));
-                    if (prodErr) throw prodErr;
-                }
+                lastConfigSignature = computeConfigSignature();
             } catch (e) {
                 if (throwOnError) throw e;
             }
         }
 
-        function computeStoreSignature() {
+        async function syncToSupabaseBackground(throwOnError = false) {
+            await syncConfigToSupabase(throwOnError);
+        }
+
+        async function syncAllProductsToSupabase(throwOnError = false) {
+            const client = initSupabaseClient();
+            if (!client || !storeData.products.length) return;
             try {
+                const { error: prodErr } = await client.from('store_products').upsert(
+                    storeData.products.map(p => ({ id: p.id, data: p, updated_at: new Date().toISOString() }))
+                );
+                if (prodErr) throw prodErr;
+                lastProductsSignature = computeProductsSignature();
+            } catch (e) {
+                if (throwOnError) throw e;
+            }
+        }
+
+        function computeConfigSignature() {
+            try {
+                const s = storeData.settings || {};
                 return JSON.stringify({
-                    s: storeData.settings,
-                    c: storeData.coupons,
-                    p: storeData.products.map(p => ({ id: p.id, n: p.name, pr: p.price, av: p.availability, sq: p.stockQty, cl: (p.codes || []).length, dt: p.deliveryType, img: p.image })),
-                    o: storeData.orders.map(o => ({ id: o.id, st: o.status, di: (o.deliveredItems || []).length }))
+                    n: s.storeName, l: (s.storeLogo || '').length, ai: (s.appIcon || '').length,
+                    pc: s.primaryColor, cc: s.customColorsEnabled, bg: s.pageBgColor, hb: s.heroBgColor,
+                    ht: s.heroTitle, hs: s.heroSubtitle, mq: s.marqueeEnabled, mqt: s.marqueeText,
+                    cur: s.currency, gc: s.gridCols, pp: s.paypalEnabled, ppm: s.paypalMode,
+                    ppc: s.paypalClientId, mt: s.manualTransferEnabled, fp: s.footerShowPayPal,
+                    fm: s.footerShowMobile, fl: (s.footerLinks || []).length, c: storeData.coupons
                 });
             } catch (e) {
                 return String(Date.now());
             }
         }
 
-        async function loadFromSupabaseInitial(silentBackground = false) {
+        function computeProductsSignature() {
+            try {
+                return JSON.stringify(storeData.products.map(p => ({
+                    id: p.id, n: p.name, cat: p.category, pr: p.price, av: p.availability,
+                    sq: p.stockQty, cl: (p.codes || []).length, dt: p.deliveryType,
+                    imgLen: (p.image || '').length, imgHead: (p.image || '').slice(0, 40)
+                })));
+            } catch (e) {
+                return String(Date.now());
+            }
+        }
+
+        function computeOrdersSignature() {
+            try {
+                return JSON.stringify(storeData.orders.map(o => ({
+                    id: o.id, st: o.status, di: (o.deliveredItems || []).length
+                })));
+            } catch (e) {
+                return String(Date.now());
+            }
+        }
+
+        function markCloudConnectedUI() {
+            const badge = document.getElementById('cloud-sync-badge');
+            if (badge) badge.classList.remove('hidden');
+            const pill = document.getElementById('supa-status-pill');
+            if (pill) {
+                pill.className = 'px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700 text-[11px] font-bold';
+                pill.textContent = '✅ متصل ومفعّل تلقائياً';
+            }
+            setupSupabaseRealtime();
+            startLiveCloudAutoSync();
+        }
+
+        async function loadConfigFromSupabase(silentBackground = false) {
             const client = initSupabaseClient();
             if (!client) return false;
             try {
-                const [cfgRes, prodRes, ordRes] = await Promise.all([
-                    client.from('store_config').select('data').eq('id', 'main').maybeSingle(),
-                    client.from('store_products').select('data'),
-                    client.from('store_orders').select('data')
-                ]);
-
+                const cfgRes = await client.from('store_config').select('data').eq('id', 'main').maybeSingle();
                 if (cfgRes.error) throw cfgRes.error;
-                if (prodRes.error) throw prodRes.error;
-                if (ordRes.error) throw ordRes.error;
-
                 if (cfgRes.data && cfgRes.data.data) {
                     const remoteCfg = cfgRes.data.data;
                     if (remoteCfg.settings) {
@@ -4274,40 +4388,123 @@ end $$;
                     }
                     if (Array.isArray(remoteCfg.coupons)) storeData.coupons = remoteCfg.coupons;
                 }
+                const newSig = computeConfigSignature();
+                const changed = newSig !== lastConfigSignature;
+                lastConfigSignature = newSig;
+                if (changed) {
+                    persistLocalCacheSafely();
+                    applyThemeAndContent();
+                }
+                return true;
+            } catch (e) {
+                return false;
+            }
+        }
+
+        async function loadProductsFromSupabase(silentBackground = false) {
+            const client = initSupabaseClient();
+            if (!client) return false;
+            try {
+                const prodRes = await client.from('store_products').select('data');
+                if (prodRes.error) throw prodRes.error;
                 if (prodRes.data) {
                     storeData.products = prodRes.data.map(r => r.data).filter(Boolean);
                 }
-                if (ordRes.data) {
-                    storeData.orders = ordRes.data.map(r => r.data).filter(Boolean).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-                }
-
-                const newSig = computeStoreSignature();
-                const changed = newSig !== lastCloudSnapshotSignature;
-                lastCloudSnapshotSignature = newSig;
-
-                persistLocalCacheSafely();
-                const badge = document.getElementById('cloud-sync-badge');
-                if (badge) badge.classList.remove('hidden');
-                const pill = document.getElementById('supa-status-pill');
-                if (pill) {
-                    pill.className = 'px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-700 text-[11px] font-bold';
-                    pill.textContent = '✅ متصل ومفعّل تلقائياً';
-                }
-                setupSupabaseRealtime();
-                startLiveCloudAutoSync();
-
-                if (silentBackground && changed) {
-                    applyThemeAndContent();
+                const wasLoading = isInitialCloudLoading;
+                isInitialCloudLoading = false;
+                const newSig = computeProductsSignature();
+                const changed = newSig !== lastProductsSignature;
+                lastProductsSignature = newSig;
+                if (changed || wasLoading) {
+                    persistLocalCacheSafely();
                     renderProducts();
-                    const recModal = document.getElementById('receipt-modal');
-                    if (recModal && !recModal.classList.contains('hidden') && recModal.dataset.activeOrderId) {
+                    if (!document.getElementById('admin-dashboard').classList.contains('hidden')) {
+                        renderAdminProducts();
+                    }
+                }
+                return true;
+            } catch (e) {
+                isInitialCloudLoading = false;
+                return false;
+            }
+        }
+
+        async function loadOrdersFromSupabase(force = false) {
+            const client = initSupabaseClient();
+            if (!client) return false;
+            const adminOpen = !document.getElementById('admin-dashboard').classList.contains('hidden');
+            const recModal = document.getElementById('receipt-modal');
+            const recOpen = recModal && !recModal.classList.contains('hidden');
+
+            // إذا كانت نافذة الفاتورة مفتوحة عند العميل، نجلب حالة هذا الطلب وحده فوراً
+            if (!force && !adminOpen && recOpen && recModal.dataset.activeOrderId) {
+                try {
+                    const { data, error } = await client.from('store_orders').select('data').eq('id', recModal.dataset.activeOrderId).maybeSingle();
+                    if (!error && data && data.data) {
+                        const idx = storeData.orders.findIndex(o => o.id === data.data.id);
+                        const prevStr = idx !== -1 ? JSON.stringify(storeData.orders[idx]) : '';
+                        const nextStr = JSON.stringify(data.data);
+                        if (prevStr !== nextStr) {
+                            if (idx !== -1) storeData.orders[idx] = data.data;
+                            else storeData.orders.unshift(data.data);
+                            persistLocalCacheSafely();
+                            showOrderReceiptModal(data.data);
+                        }
+                    }
+                } catch (e) {}
+                return true;
+            }
+
+            if (!force && !adminOpen) {
+                return true;
+            }
+
+            try {
+                // استعلام خفيف أولاً لمعرفة الطلبات الجديدة أو المعدّلة فقط دون إعادة تحميل صور الإيصالات القديمة
+                const metaRes = await client.from('store_orders').select('id, updated_at');
+                if (metaRes.error) throw metaRes.error;
+                const remoteRows = metaRes.data || [];
+                const remoteIdsSet = new Set(remoteRows.map(r => r.id));
+
+                // حذف الطلبات المحذوفة من السحابة
+                const beforeLen = storeData.orders.length;
+                storeData.orders = storeData.orders.filter(o => remoteIdsSet.has(o.id));
+                let changed = storeData.orders.length !== beforeLen;
+
+                // تحديد الطلبات الجديدة أو المحدثة فقط لجلب بياناتها
+                const idsToFetch = [];
+                remoteRows.forEach(r => {
+                    const local = storeData.orders.find(o => o.id === r.id);
+                    if (!local || (r.updated_at && local._cloudUpdatedAt !== r.updated_at)) {
+                        idsToFetch.push({ id: r.id, updated_at: r.updated_at });
+                    }
+                });
+
+                if (idsToFetch.length > 0) {
+                    const fetchRes = await client.from('store_orders').select('id, data, updated_at').in('id', idsToFetch.map(x => x.id));
+                    if (!fetchRes.error && Array.isArray(fetchRes.data)) {
+                        fetchRes.data.forEach(row => {
+                            if (!row || !row.data) return;
+                            const ord = Object.assign({}, row.data, { _cloudUpdatedAt: row.updated_at || new Date().toISOString() });
+                            const idx = storeData.orders.findIndex(o => o.id === ord.id);
+                            if (idx !== -1) storeData.orders[idx] = ord;
+                            else storeData.orders.unshift(ord);
+                            changed = true;
+                        });
+                    }
+                }
+
+                if (changed || force) {
+                    storeData.orders.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+                    lastOrdersSignature = computeOrdersSignature();
+                    persistLocalCacheSafely();
+                    if (recOpen && recModal.dataset.activeOrderId) {
                         const activeOrd = storeData.orders.find(o => o.id === recModal.dataset.activeOrderId);
                         if (activeOrd) showOrderReceiptModal(activeOrd);
                     }
-                    if (!document.getElementById('admin-dashboard').classList.contains('hidden')) {
-                        renderAdminOverview();
-                        renderAdminProducts();
+                    if (adminOpen) {
                         renderAdminOrders();
+                        renderAdminOverview();
                     }
                 }
                 return true;
@@ -4316,13 +4513,39 @@ end $$;
             }
         }
 
+        async function loadFromSupabaseInitial(silentBackground = false) {
+            const client = initSupabaseClient();
+            if (!client) return false;
+            if (isCloudSyncInFlight) return true;
+            isCloudSyncInFlight = true;
+            try {
+                const [cfgOk, prodOk] = await Promise.all([
+                    loadConfigFromSupabase(silentBackground),
+                    loadProductsFromSupabase(silentBackground),
+                    loadOrdersFromSupabase(false)
+                ]);
+                if (cfgOk || prodOk) {
+                    markCloudConnectedUI();
+                    return true;
+                }
+                return false;
+            } finally {
+                isCloudSyncInFlight = false;
+            }
+        }
+
         function startLiveCloudAutoSync() {
             if (liveSyncIntervalId) return;
             liveSyncIntervalId = setInterval(() => {
-                if (document.visibilityState === 'visible' && initSupabaseClient()) {
-                    loadFromSupabaseInitial(true);
+                if (document.visibilityState !== 'visible' || !initSupabaseClient()) return;
+                const adminOpen = !document.getElementById('admin-dashboard').classList.contains('hidden');
+                const recModal = document.getElementById('receipt-modal');
+                const recOpen = recModal && !recModal.classList.contains('hidden');
+                if (adminOpen || recOpen) {
+                    loadOrdersFromSupabase(false);
                 }
-            }, 5000);
+                loadFromSupabaseInitial(true);
+            }, 3000);
         }
 
         function setupSupabaseRealtime() {
@@ -4333,12 +4556,14 @@ end $$;
                     .on('postgres_changes', { event: '*', schema: 'public', table: 'store_orders' }, (payload) => {
                         if (payload.eventType === 'DELETE' && payload.old && payload.old.id) {
                             storeData.orders = storeData.orders.filter(o => o.id !== payload.old.id);
+                            lastOrdersSignature = computeOrdersSignature();
                             persistLocalCacheSafely();
                         } else if (payload.new && payload.new.data) {
                             const updatedOrder = payload.new.data;
                             const idx = storeData.orders.findIndex(o => o.id === updatedOrder.id);
                             if (idx !== -1) storeData.orders[idx] = updatedOrder;
                             else storeData.orders.unshift(updatedOrder);
+                            lastOrdersSignature = computeOrdersSignature();
                             persistLocalCacheSafely();
 
                             const recModal = document.getElementById('receipt-modal');
@@ -4351,16 +4576,37 @@ end $$;
                             renderAdminOverview();
                         }
                     })
-                    .on('postgres_changes', { event: '*', schema: 'public', table: 'store_products' }, async () => {
-                        await loadFromSupabaseInitial();
+                    .on('postgres_changes', { event: '*', schema: 'public', table: 'store_products' }, (payload) => {
+                        if (payload.eventType === 'DELETE' && payload.old && payload.old.id) {
+                            storeData.products = storeData.products.filter(p => p.id !== payload.old.id);
+                        } else if (payload.new && payload.new.data) {
+                            const prod = payload.new.data;
+                            const idx = storeData.products.findIndex(p => p.id === prod.id);
+                            if (idx !== -1) storeData.products[idx] = prod;
+                            else storeData.products.unshift(prod);
+                        }
+                        lastProductsSignature = computeProductsSignature();
+                        persistLocalCacheSafely();
                         renderProducts();
                         if (!document.getElementById('admin-dashboard').classList.contains('hidden')) {
                             renderAdminProducts();
                         }
                     })
-                    .on('postgres_changes', { event: '*', schema: 'public', table: 'store_config' }, async () => {
-                        await loadFromSupabaseInitial();
-                        applyThemeAndContent();
+                    .on('postgres_changes', { event: '*', schema: 'public', table: 'store_config' }, (payload) => {
+                        if (payload.new && payload.new.data) {
+                            const remoteCfg = payload.new.data;
+                            if (remoteCfg.settings) {
+                                const keepUrl = DEFAULT_SUPABASE_URL || storeData.settings.supabaseUrl;
+                                const keepKey = DEFAULT_SUPABASE_KEY || storeData.settings.supabaseKey;
+                                storeData.settings = Object.assign({}, storeData.settings, remoteCfg.settings);
+                                if (keepUrl) storeData.settings.supabaseUrl = keepUrl;
+                                if (keepKey) storeData.settings.supabaseKey = keepKey;
+                            }
+                            if (Array.isArray(remoteCfg.coupons)) storeData.coupons = remoteCfg.coupons;
+                            lastConfigSignature = computeConfigSignature();
+                            persistLocalCacheSafely();
+                            applyThemeAndContent();
+                        }
                     })
                     .subscribe();
             } catch (e) {}
@@ -4397,14 +4643,20 @@ end $$;
 
                 // إذا كانت القاعدة تحتوي على بيانات سابقة، نجلبها فوراً ولا نكتب فوقها أبداً
                 if (!cloudHasAnyData && storeData.products.length > 0) {
-                    await syncToSupabaseBackground(true);
+                    await syncConfigToSupabase(true);
+                    await syncAllProductsToSupabase(true);
                     if (storeData.orders.length) {
                         const { error: ordErr } = await client.from('store_orders').upsert(storeData.orders.map(o => ({ id: o.id, data: o, updated_at: new Date().toISOString() })));
                         if (ordErr) throw ordErr;
                     }
                 }
 
-                await loadFromSupabaseInitial();
+                await Promise.all([
+                    loadConfigFromSupabase(),
+                    loadProductsFromSupabase(),
+                    loadOrdersFromSupabase(true)
+                ]);
+                markCloudConnectedUI();
                 applyThemeAndContent();
                 renderProducts();
                 renderAdminProducts();
@@ -4430,8 +4682,14 @@ end $$;
             }
             storeData.settings.supabaseUrl = url;
             storeData.settings.supabaseKey = key;
-            const ok = await loadFromSupabaseInitial();
+            const results = await Promise.all([
+                loadConfigFromSupabase(),
+                loadProductsFromSupabase(),
+                loadOrdersFromSupabase(true)
+            ]);
+            const ok = results[0] || results[1];
             if (ok) {
+                markCloudConnectedUI();
                 applyThemeAndContent();
                 renderProducts();
                 renderAdminProducts();
@@ -4455,7 +4713,8 @@ end $$;
                 storeData.settings.supabaseUrl = url;
                 storeData.settings.supabaseKey = key;
                 try {
-                    await syncToSupabaseBackground(true);
+                    await syncConfigToSupabase(true);
+                    await syncAllProductsToSupabase(true);
                 } catch (e) {
                     showToast('تنبيه: تعذرت المزامنة قبل التحميل: ' + (e.message || ''), 'error');
                 }
