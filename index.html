@@ -1673,10 +1673,13 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
         let INITIAL_PAGE_HTML = '';
         let isInitialCloudLoading = false;
         let isCloudSyncInFlight = false;
+        let isOrdersSyncInFlight = false;
+        let lastConfigUpdatedAt = '';
         let lastConfigSignature = '';
         let lastProductsSignature = '';
         let lastOrdersSignature = '';
-        let liveSyncIntervalId = null;
+        let liveOrdersIntervalId = null;
+        let liveCatalogIntervalId = null;
 
         const CURRENCIES = {
             USD: { code: 'USD', symbol: '$', rate: 1, decimals: 2 },
@@ -3050,10 +3053,10 @@ ZZZZ-3333-CCCC" class="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-90
             storeData.orders.unshift(order);
             persistLocalCacheSafely();
 
-            await syncSingleOrderToSupabase(order);
-            for (const mp of modifiedProducts) {
-                await syncSingleProductToSupabase(mp);
-            }
+            await Promise.all([
+                syncSingleOrderToSupabase(order),
+                ...modifiedProducts.map(mp => syncSingleProductToSupabase(mp))
+            ]);
 
             cart = [];
             appliedCoupon = null;
@@ -4258,10 +4261,12 @@ end $$;
             const client = initSupabaseClient();
             if (!client || !order) return true;
             try {
+                const nowIso = new Date().toISOString();
+                order._cloudUpdatedAt = nowIso;
                 const { error } = await client.from('store_orders').upsert({
                     id: order.id,
                     data: order,
-                    updated_at: new Date().toISOString()
+                    updated_at: nowIso
                 });
                 if (error) throw error;
                 lastOrdersSignature = computeOrdersSignature();
@@ -4276,10 +4281,12 @@ end $$;
             const client = initSupabaseClient();
             if (!client || !prod) return true;
             try {
+                const nowIso = new Date().toISOString();
+                prod._cloudUpdatedAt = nowIso;
                 const { error } = await client.from('store_products').upsert({
                     id: prod.id,
                     data: prod,
-                    updated_at: new Date().toISOString()
+                    updated_at: nowIso
                 });
                 if (error) throw error;
                 lastProductsSignature = computeProductsSignature();
@@ -4294,9 +4301,11 @@ end $$;
             const client = initSupabaseClient();
             if (!client) return;
             try {
+                const nowIso = new Date().toISOString();
                 const cfg = { settings: storeData.settings, coupons: storeData.coupons };
-                const { error: cfgErr } = await client.from('store_config').upsert({ id: 'main', data: cfg, updated_at: new Date().toISOString() });
+                const { error: cfgErr } = await client.from('store_config').upsert({ id: 'main', data: cfg, updated_at: nowIso });
                 if (cfgErr) throw cfgErr;
+                lastConfigUpdatedAt = nowIso;
                 lastConfigSignature = computeConfigSignature();
             } catch (e) {
                 if (throwOnError) throw e;
@@ -4375,9 +4384,18 @@ end $$;
             const client = initSupabaseClient();
             if (!client) return false;
             try {
-                const cfgRes = await client.from('store_config').select('data').eq('id', 'main').maybeSingle();
+                // فحص خفيف جداً (~40 بايت) لتجنب إعادة تحميل الشعار والإعدادات إذا لم تتغير
+                if (silentBackground && lastConfigUpdatedAt) {
+                    const metaRes = await client.from('store_config').select('updated_at').eq('id', 'main').maybeSingle();
+                    if (metaRes.error) throw metaRes.error;
+                    if (metaRes.data && metaRes.data.updated_at === lastConfigUpdatedAt) {
+                        return true;
+                    }
+                }
+                const cfgRes = await client.from('store_config').select('data, updated_at').eq('id', 'main').maybeSingle();
                 if (cfgRes.error) throw cfgRes.error;
                 if (cfgRes.data && cfgRes.data.data) {
+                    lastConfigUpdatedAt = cfgRes.data.updated_at || '';
                     const remoteCfg = cfgRes.data.data;
                     if (remoteCfg.settings) {
                         const keepUrl = DEFAULT_SUPABASE_URL || storeData.settings.supabaseUrl;
@@ -4405,17 +4423,44 @@ end $$;
             const client = initSupabaseClient();
             if (!client) return false;
             try {
-                const prodRes = await client.from('store_products').select('data');
-                if (prodRes.error) throw prodRes.error;
-                if (prodRes.data) {
-                    storeData.products = prodRes.data.map(r => r.data).filter(Boolean);
+                // مزامنة تفاضلية خفيفة: فحص المعرّفات وتاريخ التحديث فقط وعدم تحميل صور المنتجات التي لم تتغير
+                const metaRes = await client.from('store_products').select('id, updated_at');
+                if (metaRes.error) throw metaRes.error;
+                const remoteRows = metaRes.data || [];
+                const remoteIdsSet = new Set(remoteRows.map(r => r.id));
+
+                const beforeLen = storeData.products.length;
+                storeData.products = storeData.products.filter(p => remoteIdsSet.has(p.id));
+                let changed = storeData.products.length !== beforeLen;
+
+                const idsToFetch = [];
+                remoteRows.forEach(r => {
+                    const local = storeData.products.find(p => p.id === r.id);
+                    if (!local || (r.updated_at && local._cloudUpdatedAt !== r.updated_at)) {
+                        idsToFetch.push(r.id);
+                    }
+                });
+
+                if (idsToFetch.length > 0) {
+                    const fetchRes = await client.from('store_products').select('id, data, updated_at').in('id', idsToFetch);
+                    if (fetchRes.error) throw fetchRes.error;
+                    if (Array.isArray(fetchRes.data)) {
+                        fetchRes.data.forEach(row => {
+                            if (!row || !row.data) return;
+                            const prod = Object.assign({}, row.data, { _cloudUpdatedAt: row.updated_at || '' });
+                            const idx = storeData.products.findIndex(p => p.id === prod.id);
+                            if (idx !== -1) storeData.products[idx] = prod;
+                            else storeData.products.unshift(prod);
+                            changed = true;
+                        });
+                    }
                 }
+
                 const wasLoading = isInitialCloudLoading;
                 isInitialCloudLoading = false;
                 const newSig = computeProductsSignature();
-                const changed = newSig !== lastProductsSignature;
-                lastProductsSignature = newSig;
-                if (changed || wasLoading) {
+                if (changed || newSig !== lastProductsSignature || wasLoading) {
+                    lastProductsSignature = newSig;
                     persistLocalCacheSafely();
                     renderProducts();
                     if (!document.getElementById('admin-dashboard').classList.contains('hidden')) {
@@ -4432,26 +4477,31 @@ end $$;
         async function loadOrdersFromSupabase(force = false) {
             const client = initSupabaseClient();
             if (!client) return false;
+            if (isOrdersSyncInFlight && !force) return true;
             const adminOpen = !document.getElementById('admin-dashboard').classList.contains('hidden');
             const recModal = document.getElementById('receipt-modal');
             const recOpen = recModal && !recModal.classList.contains('hidden');
 
             // إذا كانت نافذة الفاتورة مفتوحة عند العميل، نجلب حالة هذا الطلب وحده فوراً
             if (!force && !adminOpen && recOpen && recModal.dataset.activeOrderId) {
+                isOrdersSyncInFlight = true;
                 try {
-                    const { data, error } = await client.from('store_orders').select('data').eq('id', recModal.dataset.activeOrderId).maybeSingle();
+                    const { data, error } = await client.from('store_orders').select('data, updated_at').eq('id', recModal.dataset.activeOrderId).maybeSingle();
                     if (!error && data && data.data) {
-                        const idx = storeData.orders.findIndex(o => o.id === data.data.id);
+                        const ord = Object.assign({}, data.data, { _cloudUpdatedAt: data.updated_at || '' });
+                        const idx = storeData.orders.findIndex(o => o.id === ord.id);
                         const prevStr = idx !== -1 ? JSON.stringify(storeData.orders[idx]) : '';
-                        const nextStr = JSON.stringify(data.data);
+                        const nextStr = JSON.stringify(ord);
                         if (prevStr !== nextStr) {
-                            if (idx !== -1) storeData.orders[idx] = data.data;
-                            else storeData.orders.unshift(data.data);
+                            if (idx !== -1) storeData.orders[idx] = ord;
+                            else storeData.orders.unshift(ord);
                             persistLocalCacheSafely();
-                            showOrderReceiptModal(data.data);
+                            showOrderReceiptModal(ord);
                         }
                     }
-                } catch (e) {}
+                } catch (e) {} finally {
+                    isOrdersSyncInFlight = false;
+                }
                 return true;
             }
 
@@ -4459,6 +4509,7 @@ end $$;
                 return true;
             }
 
+            isOrdersSyncInFlight = true;
             try {
                 // استعلام خفيف أولاً لمعرفة الطلبات الجديدة أو المعدّلة فقط دون إعادة تحميل صور الإيصالات القديمة
                 const metaRes = await client.from('store_orders').select('id, updated_at');
@@ -4473,15 +4524,19 @@ end $$;
 
                 // تحديد الطلبات الجديدة أو المحدثة فقط لجلب بياناتها
                 const idsToFetch = [];
+                let newArrivals = 0;
                 remoteRows.forEach(r => {
                     const local = storeData.orders.find(o => o.id === r.id);
-                    if (!local || (r.updated_at && local._cloudUpdatedAt !== r.updated_at)) {
-                        idsToFetch.push({ id: r.id, updated_at: r.updated_at });
+                    if (!local) {
+                        idsToFetch.push(r.id);
+                        newArrivals++;
+                    } else if (r.updated_at && local._cloudUpdatedAt !== r.updated_at) {
+                        idsToFetch.push(r.id);
                     }
                 });
 
                 if (idsToFetch.length > 0) {
-                    const fetchRes = await client.from('store_orders').select('id, data, updated_at').in('id', idsToFetch.map(x => x.id));
+                    const fetchRes = await client.from('store_orders').select('id, data, updated_at').in('id', idsToFetch);
                     if (!fetchRes.error && Array.isArray(fetchRes.data)) {
                         fetchRes.data.forEach(row => {
                             if (!row || !row.data) return;
@@ -4505,11 +4560,16 @@ end $$;
                     if (adminOpen) {
                         renderAdminOrders();
                         renderAdminOverview();
+                        if (!force && newArrivals > 0) {
+                            showToast(`🔔 وصل ${newArrivals === 1 ? 'طلب جديد' : newArrivals + ' طلبات جديدة'} الآن!`);
+                        }
                     }
                 }
                 return true;
             } catch (e) {
                 return false;
+            } finally {
+                isOrdersSyncInFlight = false;
             }
         }
 
@@ -4535,17 +4595,26 @@ end $$;
         }
 
         function startLiveCloudAutoSync() {
-            if (liveSyncIntervalId) return;
-            liveSyncIntervalId = setInterval(() => {
-                if (document.visibilityState !== 'visible' || !initSupabaseClient()) return;
-                const adminOpen = !document.getElementById('admin-dashboard').classList.contains('hidden');
-                const recModal = document.getElementById('receipt-modal');
-                const recOpen = recModal && !recModal.classList.contains('hidden');
-                if (adminOpen || recOpen) {
-                    loadOrdersFromSupabase(false);
-                }
-                loadFromSupabaseInitial(true);
-            }, 3000);
+            // فحص فائق الخفة للطلبات فقط كل 2.5 ثانية عند فتح الإدارة أو الفاتورة
+            if (!liveOrdersIntervalId) {
+                liveOrdersIntervalId = setInterval(() => {
+                    if (document.visibilityState !== 'visible' || !initSupabaseClient()) return;
+                    const adminOpen = !document.getElementById('admin-dashboard').classList.contains('hidden');
+                    const recModal = document.getElementById('receipt-modal');
+                    const recOpen = recModal && !recModal.classList.contains('hidden');
+                    if (adminOpen || recOpen) {
+                        loadOrdersFromSupabase(false);
+                    }
+                }, 2500);
+            }
+            // فحص تفاضلي خفيف جداً للمنتجات والإعدادات كل 12 ثانية (لا يحمّل أي صور إلا إذا تغيّر منتج فعلاً)
+            if (!liveCatalogIntervalId) {
+                liveCatalogIntervalId = setInterval(() => {
+                    if (document.visibilityState !== 'visible' || !initSupabaseClient()) return;
+                    loadConfigFromSupabase(true);
+                    loadProductsFromSupabase(true);
+                }, 12000);
+            }
         }
 
         function setupSupabaseRealtime() {
@@ -4559,8 +4628,9 @@ end $$;
                             lastOrdersSignature = computeOrdersSignature();
                             persistLocalCacheSafely();
                         } else if (payload.new && payload.new.data) {
-                            const updatedOrder = payload.new.data;
+                            const updatedOrder = Object.assign({}, payload.new.data, { _cloudUpdatedAt: payload.new.updated_at || new Date().toISOString() });
                             const idx = storeData.orders.findIndex(o => o.id === updatedOrder.id);
+                            const isBrandNew = idx === -1;
                             if (idx !== -1) storeData.orders[idx] = updatedOrder;
                             else storeData.orders.unshift(updatedOrder);
                             lastOrdersSignature = computeOrdersSignature();
@@ -4569,6 +4639,9 @@ end $$;
                             const recModal = document.getElementById('receipt-modal');
                             if (recModal && !recModal.classList.contains('hidden') && recModal.dataset.activeOrderId === updatedOrder.id) {
                                 showOrderReceiptModal(updatedOrder);
+                            }
+                            if (isBrandNew && !document.getElementById('admin-dashboard').classList.contains('hidden')) {
+                                showToast(`🔔 وصل طلب جديد (${updatedOrder.id})!`);
                             }
                         }
                         if (!document.getElementById('admin-dashboard').classList.contains('hidden')) {
@@ -4580,7 +4653,7 @@ end $$;
                         if (payload.eventType === 'DELETE' && payload.old && payload.old.id) {
                             storeData.products = storeData.products.filter(p => p.id !== payload.old.id);
                         } else if (payload.new && payload.new.data) {
-                            const prod = payload.new.data;
+                            const prod = Object.assign({}, payload.new.data, { _cloudUpdatedAt: payload.new.updated_at || new Date().toISOString() });
                             const idx = storeData.products.findIndex(p => p.id === prod.id);
                             if (idx !== -1) storeData.products[idx] = prod;
                             else storeData.products.unshift(prod);
@@ -4594,6 +4667,7 @@ end $$;
                     })
                     .on('postgres_changes', { event: '*', schema: 'public', table: 'store_config' }, (payload) => {
                         if (payload.new && payload.new.data) {
+                            lastConfigUpdatedAt = payload.new.updated_at || '';
                             const remoteCfg = payload.new.data;
                             if (remoteCfg.settings) {
                                 const keepUrl = DEFAULT_SUPABASE_URL || storeData.settings.supabaseUrl;
